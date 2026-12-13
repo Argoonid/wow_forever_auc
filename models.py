@@ -1,8 +1,21 @@
 from datetime import datetime
 from typing import Any
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text, func
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    desc,
+    func,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
 
 
 class Base(DeclarativeBase):
@@ -48,13 +61,13 @@ class MarketTick(Base):
     __tablename__ = "market_ticks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    snapshot_id: Mapped[int] = mapped_column(Integer, ForeignKey("snapshot_runs.id", ondelete="CASCADE"), index=True)
+    snapshot_id: Mapped[int] = mapped_column(Integer, ForeignKey("snapshot_runs.id", ondelete="CASCADE"))
     snapshot_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     day_of_week: Mapped[int] = mapped_column(Integer)
     hour_of_day: Mapped[int] = mapped_column(Integer)
     source: Mapped[str] = mapped_column(String(16), default="tsm")
 
-    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    item_id: Mapped[int] = mapped_column(Integer)
     min_buyout: Mapped[int] = mapped_column(Integer)
     entry_price: Mapped[int] = mapped_column(Integer)
     wall_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -70,9 +83,16 @@ class MarketTick(Base):
     est_sold_vwap: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     __table_args__ = (
-        Index("ix_tick_item_season", "item_id", "day_of_week", "hour_of_day"),
+        Index("uq_market_ticks_snap_item", "snapshot_id", "item_id", unique=True),
         Index("ix_market_ticks_source_snap", "source", "snapshot_id"),
-        Index("ix_market_ticks_snap_item", "snapshot_id", "item_id"),
+        Index("ix_market_ticks_item_ts", "item_id", desc("snapshot_ts")),
+        Index(
+            "idx_market_ticks_latest_entry",
+            "item_id",
+            desc("id"),
+            postgresql_where=text("entry_price > 0"),
+            sqlite_where=text("entry_price > 0"),
+        ),
     )
 
 
@@ -144,9 +164,11 @@ class SignalCallLog(Base):
     actual_roi: Mapped[float] = mapped_column(Float, default=0.0)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+
 class CollectorState(Base):
     """Одиночное сжатое состояние лотов прошлого часа для синтетической ленты сделок (cron / GitHub Actions)."""
     __tablename__ = "collector_state"
+
     state_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     snapshot_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     payload: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
