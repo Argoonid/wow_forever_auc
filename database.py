@@ -71,10 +71,7 @@ async def init_market_db() -> None:
     meta = _get_all_metadata()
     market_tables = [t for t in meta.sorted_tables if t.name not in PERSONAL_TABLES]
     async with market_engine.begin() as conn:
-        if IS_MARKET_POSTGRES:
-            await conn.execute(text("ALTER TABLE IF EXISTS items_meta ALTER COLUMN icon_name TYPE VARCHAR(255)"))
-            await conn.execute(text("ALTER TABLE IF EXISTS items_meta ALTER COLUMN name TYPE VARCHAR(255)"))
-        else:
+        if not IS_MARKET_POSTGRES:
             await conn.execute(text("PRAGMA journal_mode=WAL"))
             await conn.execute(text("PRAGMA synchronous=NORMAL"))
         await conn.run_sync(lambda sync_conn: meta.create_all(sync_conn, tables=market_tables))
