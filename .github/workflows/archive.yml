@@ -1,0 +1,65 @@
+name: Archive Market Ticks to Lake
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: "Сколько последних дней оставлять в Neon"
+        required: false
+        default: "14"
+      dry_run:
+        description: "Только проверка без записи и удаления (true/false)"
+        required: false
+        default: "false"
+
+concurrency:
+  group: archive-to-lake
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code repo
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      - name: Checkout cold lake repo
+        uses: actions/checkout@v4
+        with:
+          repository: Argoonid/wow-forever-market-lake
+          token: ${{ secrets.LAKE_PAT }}
+          path: lake
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: app/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+
+      - name: Configure git identity for lake repo
+        run: |
+          git -C lake config user.name "github-actions[bot]"
+          git -C lake config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run archival to Parquet Lake
+        working-directory: app
+        env:
+          MARKET_DATABASE_URL: ${{ secrets.MARKET_DATABASE_URL }}
+        run: |
+          ARGS="--lake-dir ../lake --retention-days ${{ github.event.inputs.retention_days || '14' }}"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          python archive_to_lake.py $ARGS
