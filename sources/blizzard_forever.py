@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import httpx
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from config import settings
 from database import async_session_factory
 from models import CollectorState, ItemMeta, MarketTick
@@ -530,7 +531,7 @@ class BlizzardForeverSource:
                 for row in regular_auctions:
                     item_obj = row.get("item") or {}
                     iid = int(item_obj.get("id") or 0)
-                    if iid not in known_meta:
+                    if iid <= 0:
                         continue
                     buyout = int(row.get("buyout") or 0)
                     qty = max(1, int(row.get("quantity") or 1))
@@ -567,33 +568,44 @@ class BlizzardForeverSource:
                 has_v4_cols = hasattr(MarketTick, "cheap_qty")
 
                 ticks: list[MarketTick] = []
-                new_items_added = 0
+                new_meta_rows: list[dict] = []
                 dow = snapshot_ts.weekday()
                 hod = snapshot_ts.hour
+                meta_dirty = False
 
                 for iid, stats in parsed_books.items():
                     min_b, entry_p, wall_p, total_q, num_auc, cheap_q, gap_q, p25_p = stats
                     meta = known_meta.get(iid)
 
                     if not meta:
-                        if entry_p < MIN_AUTO_ADD_PRICE_COPPER or (total_q < 40 and num_auc < 5):
-                            continue
-                        est_velocity = round(max(25.0, min(5000.0, total_q * 0.35)), 1)
-                        meta = ItemMeta(
-                            item_id=iid,
-                            name=f"Item_{iid}",
-                            category="shadow",
-                            is_active_pool=False,
-                            velocity_score=est_velocity,
+                        est_velocity = round(max(1.0, min(5000.0, total_q * 0.35)), 1)
+                        new_meta_rows.append(
+                            {
+                                "item_id": iid,
+                                "name": f"Item_{iid}",
+                                "category": "commodity" if iid in comm_books else "regular",
+                                "max_stack": 20,
+                                "vendor_sell_price": 0,
+                                "tsm_market_value": 0,
+                                "tsm_historical_value": 0,
+                                "tsm_sale_rate": 0.0,
+                                "is_active_pool": True,
+                                "is_hidden": False,
+                                "velocity_score": est_velocity,
+                                "meta_resolved": False,
+                            }
                         )
-                        session.add(meta)
-                        known_meta[iid] = meta
-                        new_items_added += 1
-                    elif meta.velocity_score <= 0:
-                        meta.velocity_score = round(max(15.0, min(5000.0, total_q * 0.35)), 1)
+                        ref_market = 0
+                    else:
+                        if meta.velocity_score <= 0:
+                            meta.velocity_score = round(max(1.0, min(5000.0, total_q * 0.35)), 1)
+                            meta_dirty = True
+                        if not meta.is_active_pool and not meta.is_hidden:
+                            meta.is_active_pool = True
+                            meta_dirty = True
+                        ref_market = meta.tsm_market_value or 0
 
                     sold_q, sold_vwap = tape_map.get(iid, (0, 0))
-                    ref_market = meta.tsm_market_value or 0
 
                     tick_kwargs = dict(
                         snapshot_ts=snapshot_ts,
@@ -618,12 +630,22 @@ class BlizzardForeverSource:
                         )
                     ticks.append(MarketTick(**tick_kwargs))
 
-                keep_ids = set(known_meta.keys())
-                if new_items_added > 0:
+                new_items_added = len(new_meta_rows)
+                if new_meta_rows:
+                    for i in range(0, len(new_meta_rows), 500):
+                        chunk = new_meta_rows[i : i + 500]
+                        stmt = pg_insert(ItemMeta).values(chunk).on_conflict_do_nothing(
+                            index_elements=["item_id"]
+                        )
+                        await session.execute(stmt)
+                    await session.commit()
+                elif meta_dirty:
                     await session.commit()
 
-            if is_newer_snap and cur_lots:
-                await self._save_tape_state(snapshot_ts, cur_lots, cur_entries, keep_ids)
+            # Ленту сделок держим только по commodities — иначе 140к лотов BoE раздуют collector_state
+            tape_keep_ids = set(comm_books.keys())
+            if is_newer_snap and cur_lots and tape_keep_ids:
+                await self._save_tape_state(snapshot_ts, cur_lots, cur_entries, tape_keep_ids)
 
             if new_items_added > 0:
                 await self.resolve_unknown_items(client, token, limit=80)

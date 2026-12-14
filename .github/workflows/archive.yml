@@ -8,7 +8,7 @@ on:
       retention_days:
         description: "Сколько последних дней оставлять в Neon"
         required: false
-        default: "14"
+        default: "6"
       dry_run:
         description: "Только проверка без записи и удаления (true/false)"
         required: false
@@ -58,7 +58,7 @@ jobs:
         env:
           MARKET_DATABASE_URL: ${{ secrets.MARKET_DATABASE_URL }}
         run: |
-          ARGS="--lake-dir ../lake --retention-days ${{ github.event.inputs.retention_days || '14' }}"
+          ARGS="--lake-dir ../lake --retention-days ${{ github.event.inputs.retention_days || '6' }}"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi

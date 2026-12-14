@@ -3,9 +3,12 @@ import logging
 import time
 from collections import defaultdict
 from datetime import timezone
+
 from sqlalchemy import asc, desc, func, select
+
 from database import async_session_factory
 from models import ItemMeta, MarketTick, SnapshotRun
+
 from .constants import (
     HIST_WINDOW_SNAPSHOTS,
     LATEST_CHECK_TTL_SEC,
@@ -16,6 +19,11 @@ from .constants import (
 from .types import HistPoint, MetaLite, SnapshotCache, TickLite
 
 logger = logging.getLogger("analyzer")
+
+# Жёсткий потолок загрузки 120ч-истории при полном рынке (иначе 7.4k * 120 ≈ 890k строк на прогрев)
+HIST_MIN_AUCTIONS = 6
+HIST_MIN_QTY = 15
+HIST_MAX_ITEMS = 1500
 
 _cache = SnapshotCache()
 _cache_lock = asyncio.Lock()
@@ -81,12 +89,14 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
             raw_snap_ts = target_run.snapshot_ts
             snap_ts_utc = raw_snap_ts if raw_snap_ts.tzinfo else raw_snap_ts.replace(tzinfo=timezone.utc)
 
+            # Считаем по snapshot_runs: O(сотни строк) и не сбрасывается при ротации тиков в Lake
             runs_count = int(
                 (
                     await session.execute(
-                        select(func.count(func.distinct(MarketTick.snapshot_id))).where(
-                            MarketTick.source == "blizzard",
-                            MarketTick.snapshot_id >= cutoff_snap_id,
+                        select(func.count(SnapshotRun.id)).where(
+                            SnapshotRun.source == "blizzard",
+                            SnapshotRun.id >= cutoff_snap_id,
+                            SnapshotRun.tracked_items_count > 0,
                         )
                     )
                 ).scalar()
@@ -172,6 +182,26 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
 
             latest_tape_active = any(t.est_sold_qty > 0 for t in latest_ticks.values())
 
+            # Отбираем только ликвидные позиции + рейд-радар для 120ч истории
+            liquid_candidates: list[tuple[int, int, int]] = []
+            for iid, tick in latest_ticks.items():
+                if iid in RAID_WATCH_ID_SET:
+                    continue
+                meta = items_map.get(iid)
+                if not meta or meta.is_hidden:
+                    continue
+                if tick.entry_price < 20:
+                    continue
+                if tick.num_auctions < HIST_MIN_AUCTIONS or tick.quantity < HIST_MIN_QTY:
+                    continue
+                liquid_candidates.append((tick.num_auctions, tick.quantity, iid))
+
+            liquid_candidates.sort(reverse=True)
+            hist_item_ids = sorted(
+                RAID_WATCH_ID_SET | {iid for _, _, iid in liquid_candidates[:HIST_MAX_ITEMS]}
+            )
+            hist_item_set = set(hist_item_ids)
+
             # История строго по монотонному id: >= cutoff_snap_id и строго < target_run.id
             hist_runs = (
                 await session.execute(
@@ -196,7 +226,7 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
             hist_run_ids = [int(r[0]) for r in hist_runs]
             hist_by_item: dict[int, list[HistPoint]] = defaultdict(list)
 
-            if hist_run_ids:
+            if hist_run_ids and hist_item_ids:
                 h_cols = [
                     MarketTick.snapshot_id,   # 0
                     MarketTick.item_id,       # 1
@@ -215,6 +245,7 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
                         .where(
                             MarketTick.source == "blizzard",
                             MarketTick.snapshot_id.in_(hist_run_ids),
+                            MarketTick.item_id.in_(hist_item_ids),
                             MarketTick.entry_price > 0,
                         )
                         .order_by(asc(MarketTick.snapshot_id))
@@ -230,7 +261,7 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
 
                 for row in h_rows:
                     iid_int = int(row[1])
-                    if iid_int in latest_ticks or iid_int in RAID_WATCH_ID_SET:
+                    if iid_int in hist_item_set:
                         sid = int(row[0])
                         sold_q = int(row[7] or 0) if (has_v4_cols and sid in tape_snap_ids) else -1
                         hist_by_item[iid_int].append(
@@ -260,13 +291,15 @@ async def load_snapshot_context(snapshot_id: int | None = None, force_reload: bo
             _cache.raid_radar_cache = None
 
             logger.info(
-                "Кэш анализатора %s прогрет: snapshot_id=%d (prev=%s, min=%d), blizzard_snaps=%d, позиций=%d, лента=%s",
+                "Кэш анализатора %s прогрет: snapshot_id=%d (prev=%s, min=%d), blizzard_snaps=%d, "
+                "спот=%d поз., история=%d поз., лента=%s",
                 MODEL_VERSION,
                 target_run.id,
                 prev_snapshot_id,
                 cutoff_snap_id,
                 runs_count,
                 len(latest_ticks),
+                len(hist_by_item),
                 "ON" if latest_tape_active else "OFF",
             )
             return _cache

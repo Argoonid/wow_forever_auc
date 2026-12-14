@@ -1,7 +1,11 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
-from sqlalchemy import delete, desc, select
+import os
+from datetime import datetime, timezone
+
+from sqlalchemy import desc, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
 from analyzer import RAID_WATCHLIST_IDS, evaluate_opportunities
 from config import STARTER_ACTIVE_POOL, settings
 from database import async_session_factory, init_market_db, market_engine
@@ -14,23 +18,19 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("collect_once")
 
 RAID_WATCH_ID_SET: set[int] = {iid for iid, _ in RAID_WATCHLIST_IDS}
+PINNED_IDS: set[int] = set(STARTER_ACTIVE_POOL.keys()) | RAID_WATCH_ID_SET
+TICK_INSERT_BATCH_SIZE = 1000
 
 
-async def prune_old_ticks() -> None:
-    if settings.RETENTION_DAYS <= 0:
-        return
-    cutoff = datetime.now(timezone.utc) - timedelta(days=settings.RETENTION_DAYS)
-    async with async_session_factory() as session:
-        res = await session.execute(delete(MarketTick).where(MarketTick.snapshot_ts < cutoff))
-        await session.commit()
-        if res.rowcount and res.rowcount > 0:
-            logger.info(f"Автоочистка: удалено {res.rowcount} устаревших тиков старше {settings.RETENTION_DAYS} дн.")
+def _is_full_market_mode() -> bool:
+    return os.getenv("COLLECT_FULL_MARKET", "true").strip().lower() not in {"0", "false", "no"}
 
 
 async def run_once() -> None:
     await init_market_db()
     source = BlizzardForeverSource()
     source_name = "blizzard"
+    full_market = _is_full_market_mode()
 
     snapshot_ts, ticks = await source.fetch_market_snapshot()
     if snapshot_ts.tzinfo is None:
@@ -46,7 +46,7 @@ async def run_once() -> None:
             SnapshotRun.snapshot_ts == snapshot_ts,
         )
         if (await session.execute(dup_stmt)).scalar_one_or_none():
-            logger.info(f"Срез [{snapshot_ts.isoformat()}] уже есть в облачной БД — пропуск.")
+            logger.info("Срез [%s] уже есть в облачной БД — пропуск.", snapshot_ts.isoformat())
             return
 
         prev_run = (
@@ -62,22 +62,47 @@ async def run_once() -> None:
             gap_minutes = round((snapshot_ts - prev_ts).total_seconds() / 60.0, 1)
             is_continuous = gap_minutes <= settings.MAX_CONTINUOUS_GAP_MINUTES
 
-        # Теневой пул сортируем по числу лотов и денежной глубине, а не по сырому quantity
-        top_shadow_ids = {
-            t.item_id
-            for t in sorted(
-                ticks,
-                key=lambda x: (int(x.num_auctions or 0), int(x.entry_price or 0) * int(x.quantity or 0)),
-                reverse=True,
-            )[: settings.SHADOW_POOL_LIMIT]
-        }
-        known_items = {row.item_id: row for row in (await session.execute(select(ItemMeta))).scalars().all()}
-        active_ids = (
-            set(STARTER_ACTIVE_POOL.keys())
-            | RAID_WATCH_ID_SET
-            | {iid for iid, m in known_items.items() if m.is_active_pool}
-        )
-        tracked_ids = active_ids | top_shadow_ids
+        if full_market:
+            selected_ticks = ticks
+        else:
+            top_shadow_ids = {
+                t.item_id
+                for t in sorted(
+                    ticks,
+                    key=lambda x: (int(x.num_auctions or 0), int(x.entry_price or 0) * int(x.quantity or 0)),
+                    reverse=True,
+                )[: settings.SHADOW_POOL_LIMIT]
+            }
+            active_meta_ids = set(
+                (await session.execute(select(ItemMeta.item_id).where(ItemMeta.is_active_pool.is_(True))))
+                .scalars()
+                .all()
+            )
+            tracked_ids = PINNED_IDS | active_meta_ids | top_shadow_ids
+            selected_ticks = [t for t in ticks if t.item_id in tracked_ids]
+
+        # Подстраховка: закреплённые позиции из STARTER / RAID всегда активны в справочнике
+        present_pinned = {t.item_id for t in selected_ticks if t.item_id in PINNED_IDS}
+        if present_pinned:
+            pinned_rows = (
+                await session.execute(select(ItemMeta).where(ItemMeta.item_id.in_(present_pinned)))
+            ).scalars().all()
+            pinned_map = {r.item_id: r for r in pinned_rows}
+            for iid in present_pinned:
+                meta = pinned_map.get(iid)
+                if meta is None:
+                    starter = STARTER_ACTIVE_POOL.get(iid)
+                    session.add(
+                        ItemMeta(
+                            item_id=iid,
+                            name=starter["name"] if starter else f"Item_{iid}",
+                            category=starter["category"] if starter else "raid",
+                            max_stack=starter["stack"] if starter else 20,
+                            is_active_pool=True,
+                        )
+                    )
+                elif not meta.is_active_pool:
+                    meta.is_active_pool = True
 
         run = SnapshotRun(
             source=source_name,
@@ -90,61 +115,58 @@ async def run_once() -> None:
         await session.flush()
 
         has_v4_cols = hasattr(MarketTick, "cheap_qty")
-        db_ticks = []
-        for t in ticks:
-            if t.item_id not in tracked_ids:
-                continue
+        dow = snapshot_ts.weekday()
+        hod = snapshot_ts.hour
 
-            meta = known_items.get(t.item_id)
-            if not meta:
-                starter = STARTER_ACTIVE_POOL.get(t.item_id)
-                is_pinned = bool(starter) or (t.item_id in RAID_WATCH_ID_SET)
-                meta = ItemMeta(
-                    item_id=t.item_id,
-                    name=starter["name"] if starter else f"Item_{t.item_id}",
-                    category=starter["category"] if starter else ("raid" if t.item_id in RAID_WATCH_ID_SET else "shadow"),
-                    max_stack=starter["stack"] if starter else 20,
-                    is_active_pool=is_pinned,
-                )
-                session.add(meta)
-                known_items[t.item_id] = meta
-            elif t.item_id in RAID_WATCH_ID_SET and not meta.is_active_pool:
-                meta.is_active_pool = True
-
-            tick_kwargs = dict(
-                snapshot_id=run.id,
-                snapshot_ts=snapshot_ts,
-                day_of_week=snapshot_ts.weekday(),
-                hour_of_day=snapshot_ts.hour,
-                source=source_name,
-                item_id=t.item_id,
-                min_buyout=t.min_buyout,
-                entry_price=t.entry_price,
-                wall_price=t.wall_price,
-                market_value=t.market_value,
-                quantity=t.quantity,
-                num_auctions=t.num_auctions,
-            )
+        tick_rows: list[dict] = []
+        for t in selected_ticks:
+            row = {
+                "snapshot_id": run.id,
+                "snapshot_ts": snapshot_ts,
+                "day_of_week": dow,
+                "hour_of_day": hod,
+                "source": source_name,
+                "item_id": t.item_id,
+                "min_buyout": t.min_buyout,
+                "entry_price": t.entry_price,
+                "wall_price": t.wall_price,
+                "market_value": t.market_value,
+                "quantity": t.quantity,
+                "num_auctions": t.num_auctions,
+            }
             if has_v4_cols:
-                tick_kwargs.update(
+                row.update(
                     cheap_qty=int(getattr(t, "cheap_qty", 0) or 0),
                     gap_qty=int(getattr(t, "gap_qty", 0) or 0),
                     book_p25_price=int(getattr(t, "book_p25_price", 0) or 0),
                     est_sold_qty=int(getattr(t, "est_sold_qty", 0) or 0),
                     est_sold_vwap=int(getattr(t, "est_sold_vwap", 0) or 0),
                 )
+            tick_rows.append(row)
 
-            db_ticks.append(MarketTick(**tick_kwargs))
+        inserted_total = 0
+        for i in range(0, len(tick_rows), TICK_INSERT_BATCH_SIZE):
+            batch = tick_rows[i : i + TICK_INSERT_BATCH_SIZE]
+            stmt = pg_insert(MarketTick).values(batch).on_conflict_do_nothing(
+                index_elements=["snapshot_id", "item_id"]
+            )
+            res = await session.execute(stmt)
+            inserted_total += int(res.rowcount or 0)
 
-        run.tracked_items_count = len(db_ticks)
-        session.add_all(db_ticks)
+        run.tracked_items_count = inserted_total
         await session.commit()
         snapshot_id = run.id
 
-    logger.info(f"Срез #{snapshot_id} записан в облако: {len(db_ticks)} позиций (разрыв: {gap_minutes} мин).")
+    logger.info(
+        "Срез #%d записан в облако (full_market=%s): %d/%d позиций (разрыв: %s мин).",
+        snapshot_id,
+        full_market,
+        inserted_total,
+        len(tick_rows),
+        gap_minutes,
+    )
     await resolve_missing_metadata(batch_limit=80)
     await evaluate_opportunities(snapshot_id)
-    await prune_old_ticks()
 
 
 async def main() -> None:
