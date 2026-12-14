@@ -1,0 +1,14 @@
+wow_forever_dwh:
+  target: prod
+  outputs:
+    prod:
+      type: postgres
+      host: "{{ env_var('DBT_PG_HOST') }}"
+      port: "{{ env_var('DBT_PG_PORT', '5432') | int }}"
+      user: "{{ env_var('DBT_PG_USER') }}"
+      password: "{{ env_var('DBT_PG_PASSWORD') }}"
+      dbname: "{{ env_var('DBT_PG_DBNAME') }}"
+      schema: public
+      threads: 4
+      sslmode: "{{ env_var('DBT_PG_SSLMODE', 'require') }}"
+      keepalives_idle: 0

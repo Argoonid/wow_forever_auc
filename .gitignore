@@ -12,3 +12,6 @@ build/
 terminal_error.log
 app.ico
 icons_cache/
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/

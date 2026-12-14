@@ -1,0 +1,28 @@
+name: "wow_forever_dwh"
+version: "1.0.0"
+
+profile: "wow_forever_dwh"
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  min_snapshot_id: 81
+  active_source: "blizzard"
+
+models:
+  wow_forever_dwh:
+    staging:
+      +schema: stg
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table

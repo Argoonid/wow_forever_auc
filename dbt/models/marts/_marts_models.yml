@@ -1,0 +1,68 @@
+version: 2
+
+models:
+  - name: dim_items
+    description: "Измерение видимых предметов аукциона с телеметрией ликвидности за горячее окно."
+    columns:
+      - name: item_id
+        data_tests:
+          - unique
+          - not_null
+      - name: item_name
+        data_tests:
+          - not_null
+      - name: liquidity_tier
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["high", "medium", "low", "dormant"]
+
+  - name: fct_market_ticks
+    description: "Почасовая витрина тиков стакана (view поверх горячего окна Neon, без скрытых предметов)."
+    columns:
+      - name: tick_key
+        data_tests:
+          - unique
+          - not_null
+      - name: item_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_items')
+                field: item_id
+
+  - name: fct_signal_calls
+    description: "Факты торговых сигналов анализатора v4 с оценкой точности и ошибкой ROI."
+    columns:
+      - name: call_id
+        data_tests:
+          - unique
+          - not_null
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["pending", "hit", "partial", "missed"]
+
+  - name: mart_daily_item_liquidity
+    description: "Инкрементальная дневная витрина цен, волатильности, спредов и оборота по каждому предмету."
+    columns:
+      - name: daily_item_key
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_date_utc
+        data_tests:
+          - not_null
+      - name: item_id
+        data_tests:
+          - not_null
+      - name: median_entry_gold
+        data_tests:
+          - not_null
+      - name: ticks_count
+        data_tests:
+          - not_null

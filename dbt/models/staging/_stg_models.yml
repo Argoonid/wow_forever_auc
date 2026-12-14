@@ -1,0 +1,74 @@
+version: 2
+
+models:
+  - name: stg_snapshot_runs
+    description: "Чистые часовые прогоны Blizzard начиная с house_110 (snapshot_id >= 81)."
+    columns:
+      - name: snapshot_id
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_ts
+        data_tests:
+          - not_null
+      - name: snapshot_date_utc
+        data_tests:
+          - not_null
+
+  - name: stg_items_meta
+    description: "Видимый справочник предметов (без is_hidden) с ценами в меди и золоте."
+    columns:
+      - name: item_id
+        data_tests:
+          - unique
+          - not_null
+      - name: item_name
+        data_tests:
+          - not_null
+      - name: category
+        data_tests:
+          - not_null
+      - name: vendor_sell_price_gold
+        data_tests:
+          - not_null
+
+  - name: stg_market_ticks
+    description: "Очищенные почасовые тики стакана (source='blizzard', snapshot_id>=81, entry_price>0)."
+    columns:
+      - name: tick_key
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_snapshot_runs')
+                field: snapshot_id
+      - name: item_id
+        data_tests:
+          - not_null
+      - name: entry_price_gold
+        data_tests:
+          - not_null
+
+  - name: stg_signal_calls
+    description: "Торговые сигналы анализатора с распакованными метриками v4 и ценами в золоте."
+    columns:
+      - name: call_id
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_id
+        data_tests:
+          - not_null
+      - name: item_id
+        data_tests:
+          - not_null
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["pending", "hit", "partial", "missed"]

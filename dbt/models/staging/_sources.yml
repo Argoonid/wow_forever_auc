@@ -1,0 +1,59 @@
+version: 2
+
+sources:
+  - name: wow_raw
+    schema: public
+    description: "Сырые таблицы коллектора аукциона WoW Forever (слой Bronze / Hot Neon)."
+    tables:
+      - name: snapshot_runs
+        description: "Журнал почасовых запусков коллектора Blizzard API."
+        config:
+          loaded_at_field: snapshot_ts
+          freshness:
+            warn_after: {count: 2, period: hour}
+            error_after: {count: 4, period: hour}
+        columns:
+          - name: id
+            data_tests:
+              - unique
+              - not_null
+          - name: snapshot_ts
+            data_tests:
+              - not_null
+
+      - name: market_ticks
+        description: "Почасовые срезы стакана и синтетической ленты по каждому item_id (горячее окно 6 дней)."
+        config:
+          loaded_at_field: snapshot_ts
+          freshness:
+            warn_after: {count: 2, period: hour}
+            error_after: {count: 4, period: hour}
+        columns:
+          - name: id
+            data_tests:
+              - not_null
+          - name: snapshot_id
+            data_tests:
+              - not_null
+          - name: item_id
+            data_tests:
+              - not_null
+
+      - name: items_meta
+        description: "Справочник предметов аукциона (имена, иконки, цена вендору, флаги пула)."
+        columns:
+          - name: item_id
+            data_tests:
+              - unique
+              - not_null
+
+      - name: signal_calls
+        description: "Журнал торговых коллов анализатора v4 и их фактических исходов за 24ч."
+        columns:
+          - name: id
+            data_tests:
+              - unique
+              - not_null
+          - name: item_id
+            data_tests:
+              - not_null
