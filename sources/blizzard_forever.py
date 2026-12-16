@@ -4,7 +4,7 @@ import logging
 import re
 import zlib
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import httpx
 from sqlalchemy import or_, select
@@ -232,12 +232,84 @@ class BlizzardForeverSource:
         logger.info(f"Blizzard Forever: режим='{best_mode}', houseId={self.house_id} ({best_count} лотов).")
         return self.house_id
 
+    async def _get_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        params: dict[str, str],
+        extra_headers: dict[str, str] | None = None,
+        timeout: float = 45.0,
+        max_attempts: int = 4,
+    ) -> httpx.Response:
+        token = await self._get_token(client)
+        last_resp: httpx.Response | None = None
+
+        for attempt in range(max_attempts):
+            headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "gzip"}
+            if extra_headers:
+                headers.update(extra_headers)
+
+            try:
+                resp = await client.get(url, params=params, headers=headers, timeout=timeout)
+            except httpx.TransportError as exc:
+                if attempt == max_attempts - 1:
+                    raise
+                wait_sec = float(2 ** (attempt + 1))
+                logger.warning("Blizzard API сетевой сбой (%s) — повтор через %.1fs.", exc, wait_sec)
+                await asyncio.sleep(wait_sec)
+                continue
+
+            last_resp = resp
+            if resp.status_code == 401 and attempt < max_attempts - 1:
+                token = await self._get_token(client, force_refresh=True)
+                continue
+
+            if resp.status_code in (429, 502, 503, 504) and attempt < max_attempts - 1:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    wait_sec = float(retry_after) if retry_after else float(2 ** (attempt + 1))
+                except ValueError:
+                    wait_sec = float(2 ** (attempt + 1))
+                wait_sec = min(max(wait_sec, 1.5), 30.0)
+                logger.warning(
+                    "Blizzard API HTTP %d (%s) — пауза %.1fs перед повтором (%d/%d).",
+                    resp.status_code,
+                    url.rsplit("/", 1)[-1],
+                    wait_sec,
+                    attempt + 1,
+                    max_attempts,
+                )
+                await asyncio.sleep(wait_sec)
+                continue
+
+            return resp
+
+        assert last_resp is not None
+        return last_resp
+
     async def _fetch_single_item_meta(
-        self, client: httpx.AsyncClient, token: str, item_id: int, sem: asyncio.Semaphore
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        item_id: int,
+        sem: asyncio.Semaphore,
+        stop_event: asyncio.Event,
     ) -> dict | None:
+        if stop_event.is_set():
+            return None
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "gzip"}
         async with sem:
-            result = {"item_id": item_id, "name": None, "sell_price": None, "max_stack": None, "icon_url": None}
+            if stop_event.is_set():
+                return None
+            result: dict[str, object] = {
+                "item_id": item_id,
+                "name": None,
+                "sell_price": None,
+                "max_stack": None,
+                "icon_url": None,
+                "not_found": False,
+                "rate_limited": False,
+            }
             try:
                 r, rm = await asyncio.gather(
                     client.get(
@@ -255,7 +327,17 @@ class BlizzardForeverSource:
                     return_exceptions=True,
                 )
 
-                if not isinstance(r, Exception) and r.status_code == 200:
+                r_status = None if isinstance(r, Exception) else r.status_code
+                rm_status = None if isinstance(rm, Exception) else rm.status_code
+
+                if r_status == 429 or rm_status == 429:
+                    result["rate_limited"] = True
+                    stop_event.set()
+                    return result
+
+                if r_status == 404:
+                    result["not_found"] = True
+                elif r_status == 200:
                     data = r.json()
                     name = data.get("name")
                     if isinstance(name, dict):
@@ -267,18 +349,21 @@ class BlizzardForeverSource:
                     if data.get("max_count"):
                         result["max_stack"] = int(data["max_count"])
 
-                if not isinstance(rm, Exception) and rm.status_code == 200:
+                if rm_status == 200:
                     for a in rm.json().get("assets") or []:
                         if a.get("key") == "icon" and a.get("value"):
                             result["icon_url"] = str(a["value"])
                             break
             except Exception:
                 return None
+            finally:
+                await asyncio.sleep(0.15)
             return result
 
     async def resolve_unknown_items(
-        self, client: httpx.AsyncClient, token: str, limit: int = 80, include_non_http_icons: bool = False
+        self, client: httpx.AsyncClient, token: str, limit: int = 60, include_non_http_icons: bool = False
     ) -> int:
+        now_utc = datetime.now(timezone.utc)
         async with async_session_factory() as session:
             conds = [
                 ItemMeta.name.like("Item_%"),
@@ -289,42 +374,72 @@ class BlizzardForeverSource:
             if include_non_http_icons:
                 conds.append(~ItemMeta.icon_name.like("http%"))
 
-            stmt = select(ItemMeta).where(or_(*conds)).limit(limit)
+            stmt = (
+                select(ItemMeta)
+                .where(
+                    or_(*conds),
+                    or_(ItemMeta.meta_retry_after.is_(None), ItemMeta.meta_retry_after <= now_utc),
+                )
+                .limit(limit)
+            )
             rows = list((await session.execute(stmt)).scalars().all())
             if not rows:
                 return 0
 
-            sem = asyncio.Semaphore(10)
-            tasks = [self._fetch_single_item_meta(client, token, r.item_id, sem) for r in rows]
+            sem = asyncio.Semaphore(4)
+            stop_event = asyncio.Event()
+            tasks = [self._fetch_single_item_meta(client, token, r.item_id, sem, stop_event) for r in rows]
             fetched = await asyncio.gather(*tasks)
 
             by_id = {r.item_id: r for r in rows}
             updated = 0
+            deferred = 0
+            rate_limited = 0
+            dirty = False
+
             for res in fetched:
                 if not res:
+                    continue
+                if res["rate_limited"]:
+                    rate_limited += 1
                     continue
                 meta = by_id.get(res["item_id"])
                 if not meta:
                     continue
+                if res["not_found"]:
+                    meta.meta_retry_after = now_utc + timedelta(days=7)
+                    deferred += 1
+                    dirty = True
+                    continue
+
                 changed = False
                 if res["name"] and (meta.name.startswith("Item_") or not meta.meta_resolved):
-                    meta.name = res["name"]
+                    meta.name = str(res["name"])
                     changed = True
-                if res["sell_price"] is not None and res["sell_price"] > 0:
-                    meta.vendor_sell_price = res["sell_price"]
+                if res["sell_price"] is not None and int(res["sell_price"]) > 0:
+                    meta.vendor_sell_price = int(res["sell_price"])
                     changed = True
                 if res["max_stack"]:
-                    meta.max_stack = res["max_stack"]
+                    meta.max_stack = int(res["max_stack"])
                 if res["icon_url"]:
-                    meta.icon_name = res["icon_url"]
+                    meta.icon_name = str(res["icon_url"])
                     changed = True
                 if changed:
                     meta.meta_resolved = True
+                    meta.meta_retry_after = None
                     updated += 1
+                    dirty = True
 
-            if updated > 0:
+            if dirty:
                 await session.commit()
-                logger.info(f"Blizzard Static API: обновлено {updated}/{len(rows)} предметов (имена и иконки CDN).")
+            if updated > 0 or deferred > 0 or rate_limited > 0:
+                logger.info(
+                    "Blizzard Static API: обновлено %d/%d (404 отложено: %d, 429 стоп: %d).",
+                    updated,
+                    len(rows),
+                    deferred,
+                    rate_limited,
+                )
             return updated
 
     async def backfill_missing_meta(self, limit: int = 600) -> int:
@@ -450,7 +565,6 @@ class BlizzardForeverSource:
         async with httpx.AsyncClient() as client:
             token = await self._get_token(client)
             house_id = await self._discover_active_house(client, token)
-            await self.resolve_unknown_items(client, token, limit=80)
 
             if self._commodity_mode == "regional_commodities":
                 primary_url = f"{self.api_base}/data/wow/auctions/commodities"
@@ -459,15 +573,14 @@ class BlizzardForeverSource:
             else:
                 primary_url = f"{self.api_base}/data/wow/ruleset/{self.ruleset_id}/auctions/{house_id}/commodities"
 
-            headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "gzip"}
-            if self._last_modified_header:
-                headers["If-Modified-Since"] = self._last_modified_header
-
-            resp = await client.get(primary_url, params={"namespace": self.namespace}, headers=headers, timeout=45.0)
-            if resp.status_code == 401:
-                token = await self._get_token(client, force_refresh=True)
-                headers["Authorization"] = f"Bearer {token}"
-                resp = await client.get(primary_url, params={"namespace": self.namespace}, headers=headers, timeout=45.0)
+            extra_headers = {"If-Modified-Since": self._last_modified_header} if self._last_modified_header else None
+            resp = await self._get_with_retry(
+                client,
+                primary_url,
+                params={"namespace": self.namespace},
+                extra_headers=extra_headers,
+                timeout=45.0,
+            )
 
             if resp.status_code == 304 and self._last_snapshot_ts is not None:
                 return self._last_snapshot_ts, []
@@ -509,10 +622,10 @@ class BlizzardForeverSource:
             regular_auctions = []
             if self._commodity_mode != "combined_house" and house_id > 0:
                 items_url = f"{self.api_base}/data/wow/ruleset/{self.ruleset_id}/auctions/{house_id}"
-                items_resp = await client.get(
+                items_resp = await self._get_with_retry(
+                    client,
                     items_url,
                     params={"namespace": self.namespace},
-                    headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "gzip"},
                     timeout=45.0,
                 )
                 if items_resp.status_code == 200:
@@ -647,8 +760,11 @@ class BlizzardForeverSource:
             if is_newer_snap and cur_lots and tape_keep_ids:
                 await self._save_tape_state(snapshot_ts, cur_lots, cur_entries, tape_keep_ids)
 
-            if new_items_added > 0:
-                await self.resolve_unknown_items(client, token, limit=80)
+            try:
+                fresh_token = await self._get_token(client)
+                await self.resolve_unknown_items(client, fresh_token, limit=60)
+            except Exception as exc:
+                logger.warning("Blizzard Static API: пропуск догрузки метаданных на этом срезе: %s", exc)
 
         logger.info(
             f"Blizzard Forever v4 ({self._commodity_mode}, house {self.house_id}): "
