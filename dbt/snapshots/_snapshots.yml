@@ -1,0 +1,16 @@
+version: 2
+
+snapshots:
+  - name: snap_items_meta
+    description: "SCD Type 2 история изменений атрибутов справочника предметов (category, vendor_sell_price, is_hidden)."
+    columns:
+      - name: dbt_scd_id
+        data_tests:
+          - unique
+          - not_null
+      - name: item_id
+        data_tests:
+          - not_null
+      - name: dbt_valid_from
+        data_tests:
+          - not_null

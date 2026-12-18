@@ -12,3 +12,14 @@ wow_forever_dwh:
       threads: 4
       sslmode: "{{ env_var('DBT_PG_SSLMODE', 'require') }}"
       keepalives_idle: 0
+    local:
+      type: postgres
+      host: "{{ env_var('DBT_LOCAL_PG_HOST', '127.0.0.1') }}"
+      port: "{{ env_var('DBT_LOCAL_PG_PORT', '5434') | int }}"
+      user: "{{ env_var('DBT_LOCAL_PG_USER', 'wow_dwh') }}"
+      password: "{{ env_var('DBT_LOCAL_PG_PASSWORD', 'wow_dwh_local') }}"
+      dbname: "{{ env_var('DBT_LOCAL_PG_DBNAME', 'wow_forever_dwh') }}"
+      schema: public
+      threads: 4
+      sslmode: disable
+      keepalives_idle: 0

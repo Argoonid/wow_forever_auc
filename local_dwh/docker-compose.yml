@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: wow_dwh_postgres
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wow_dwh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wow_dwh_local}
+      POSTGRES_DB: ${POSTGRES_DB:-wow_forever_dwh}
+      TZ: UTC
+    ports:
+      - "${LOCAL_PG_PORT:-5434}:5432"
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "work_mem=32MB"
+      - "-c"
+      - "effective_cache_size=1536MB"
+      - "-c"
+      - "maintenance_work_mem=256MB"
+      - "-c"
+      - "max_wal_size=2GB"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+    volumes:
+      - wow_dwh_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wow_dwh} -d ${POSTGRES_DB:-wow_forever_dwh}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - wow_dwh_net
+
+volumes:
+  wow_dwh_pgdata:
+
+networks:
+  wow_dwh_net:
+    name: wow_dwh_net
+    driver: bridge

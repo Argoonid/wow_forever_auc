@@ -5,10 +5,11 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent
 DBT_DIR = ROOT_DIR / "dbt"
+LOCAL_DWH_ENV = ROOT_DIR / "local_dwh" / ".env"
 
 
 def _resolve_dbt_binary() -> str:
@@ -40,6 +41,14 @@ def _build_dbt_env() -> dict[str, str]:
         env["DBT_PG_PASSWORD"] = unquote(parts.password or "")
         env["DBT_PG_DBNAME"] = parts.path.lstrip("/")
         env["DBT_PG_SSLMODE"] = query.get("sslmode", "require")
+
+    if LOCAL_DWH_ENV.is_file():
+        local_vals = dotenv_values(LOCAL_DWH_ENV)
+        env.setdefault("DBT_LOCAL_PG_HOST", local_vals.get("LOCAL_PG_HOST") or "127.0.0.1")
+        env.setdefault("DBT_LOCAL_PG_PORT", local_vals.get("LOCAL_PG_PORT") or "5434")
+        env.setdefault("DBT_LOCAL_PG_USER", local_vals.get("POSTGRES_USER") or "wow_dwh")
+        env.setdefault("DBT_LOCAL_PG_PASSWORD", local_vals.get("POSTGRES_PASSWORD") or "wow_dwh_local")
+        env.setdefault("DBT_LOCAL_PG_DBNAME", local_vals.get("POSTGRES_DB") or "wow_forever_dwh")
 
     env["DBT_PROFILES_DIR"] = str(DBT_DIR)
     return env

@@ -1,0 +1,95 @@
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  image: wow_dwh_airflow:2.10.5
+  environment: &airflow-env
+    POSTGRES_USER: ${POSTGRES_USER:-wow_dwh}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wow_dwh_local}
+    POSTGRES_DB: ${POSTGRES_DB:-wow_forever_dwh}
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-wow_dwh}:${POSTGRES_PASSWORD:-wow_dwh_local}@postgres:5432/airflow_meta
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "wow_dwh_local_dev_secret_key"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    DBT_LOCAL_PG_HOST: postgres
+    DBT_LOCAL_PG_PORT: "5432"
+    DBT_LOCAL_PG_USER: ${POSTGRES_USER:-wow_dwh}
+    DBT_LOCAL_PG_PASSWORD: ${POSTGRES_PASSWORD:-wow_dwh_local}
+    DBT_LOCAL_PG_DBNAME: ${POSTGRES_DB:-wow_forever_dwh}
+    DBT_PROFILES_DIR: /opt/wow_dbt
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ../dbt:/opt/wow_dbt:ro
+    - ../../wow-forever-market-lake/data/market_ticks:/opt/wow_lake:ro
+  networks:
+    - wow_dwh_net
+
+services:
+  airflow-init:
+    <<: *airflow-common
+    container_name: wow_dwh_airflow_init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        python - <<'PY'
+        import os, psycopg2
+        conn = psycopg2.connect(
+            host="postgres",
+            port=5432,
+            user=os.environ["POSTGRES_USER"],
+            password=os.environ["POSTGRES_PASSWORD"],
+            dbname=os.environ["POSTGRES_DB"],
+        )
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_database WHERE datname = 'airflow_meta'")
+            if not cur.fetchone():
+                cur.execute("CREATE DATABASE airflow_meta")
+                print("Created database airflow_meta")
+            else:
+                print("Database airflow_meta already exists")
+        conn.close()
+        PY
+        airflow db migrate
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER:-admin}" \
+          --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" \
+          --firstname Admin \
+          --lastname Local \
+          --role Admin \
+          --email admin@local.dev || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: wow_dwh_airflow_webserver
+    command: webserver
+    ports:
+      - "${AIRFLOW_UI_PORT:-8081}:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: wow_dwh_airflow_scheduler
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+networks:
+  wow_dwh_net:
+    external: true
