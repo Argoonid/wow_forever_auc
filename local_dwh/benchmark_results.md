@@ -14,6 +14,7 @@
 | Антипаттерн ::date vs SARGable полуинтервал (1 сутки на opt) | `All Partitions (31/31 parts) + Parallel Seq Scan` → `Partition Pruning (1/31 parts) + Index Scan` | 376.55 | 3.87 | **97.4x** | `hit=14,957 / read=58,509` | `hit=474 / read=0` | 1 |
 | Тяжёлая 14-дневная агрегация (медианы + оборот) vs Materialized View | `Parallel Seq Scan + Sort: quicksort  Memory: 14960kB` → `Index Scan` | 455.33 | 3.12 | **145.8x** | `hit=258 / read=73,456` | `hit=1,937 / read=294` | 15,537 |
 | Оконная функция (Топ-5 по категориям/дням) + work_mem / Sort | `Seq Scan + Sort: external merge  Disk: 15256kB` → `Seq Scan + Sort: quicksort  Memory: 1481kB` | 286.29 | 260.32 | **1.10x** | `hit=278 / read=3,192 (temp r=1,907 / w=1,912)` | `hit=3,470 / read=0` | 11,004 |
+| Полная OLAP-агрегация (4 млн строк, P50/P90 по категориям и дням) | `PG 16 Append + Sort + Aggregate` → `ClickHouse MergeTree (quantileExact / quantile)` | 6641.37 | 70.17 / 48.75 | **94.6x / 136.2x** | `hit=49 / read=73,466 (temp r=25,250 / w=25,261)` | `read 88.6 MB (disk 50.5 MB)` | 2,863 |
 
 ## Полные планы `EXPLAIN (ANALYZE, BUFFERS)`
 
@@ -445,4 +446,159 @@ Sort  (cost=46502.46..46989.85 rows=194957 width=74) (actual time=259.124..259.4
                           Buffers: shared hit=3470
 Planning Time: 0.217 ms
 Execution Time: 260.324 ms
+```
+
+## Шаг 5. OLTP (PostgreSQL 16) vs OLAP (ClickHouse)
+
+- **Снято (UTC):** `2026-12-18 12:45:20 UTC`
+- **ClickHouse:** `v26.11.20.21` (`MergeTree`, `PARTITION BY toYYYYMM(snapshot_ts)`, `ORDER BY (category, snapshot_date, item_id, snapshot_ts)`)
+- **Объём данных:** `4,041,352` идентичных строк (загружены напрямую из PostgreSQL за `3.17s`)
+- **Вес на диске:** PostgreSQL `raw` `574.1 MB` / `opt` `725.0 MB` vs ClickHouse `MergeTree` **`50.5 MB`** (компактнее `opt` в **14.4x**, сжатие колонок `3.3x`)
+
+| Движок / режим | Время (ms) | Ускорение vs PG | Объём чтения | Групп `(category, date)` |
+| :--- | ---: | :---: | :--- | ---: |
+| PostgreSQL 16 (`bench.market_ticks_opt`, `PERCENTILE_CONT`) | 6641.37 | 1.0x | `hit=49 / read=73,466 (temp r=25,250 / w=25,261)` | 2,863 |
+| ClickHouse (`quantileExact` — точные квантили) | 70.17 | **94.6x** | `88.6 MB` (только 5 колонок) | 2,863 |
+| ClickHouse (`quantile` — потоковые квантили) | 48.75 | **136.2x** | `88.6 MB` (только 5 колонок) | 2,863 |
+
+#### Запрос ClickHouse (`MergeTree`, без джойна на лету)
+
+```sql
+SELECT
+    category,
+    snapshot_date AS snapshot_date_utc,
+    count() AS ticks_count,
+    round(quantileExact(0.50)(entry_price) / 10000.0, 4) AS p50_entry_gold,
+    round(quantileExact(0.90)(entry_price) / 10000.0, 4) AS p90_entry_gold,
+    sum(toInt64(est_sold_qty)) AS total_est_sold_qty,
+    round(sum(toFloat64(est_sold_qty) * toFloat64(est_sold_vwap)) / 10000.0, 2) AS total_est_turnover_gold
+FROM wow_olap.market_ticks
+WHERE entry_price > 0
+GROUP BY category, snapshot_date
+ORDER BY snapshot_date DESC, total_est_turnover_gold DESC;
+```
+
+#### План PostgreSQL 16 — `6641.37 ms` (`hit=49 / read=73,466 (temp r=25,250 / w=25,261)`)
+
+```text
+Sort  (cost=827439.01..827576.04 rows=54810 width=148) (actual time=6606.517..6606.647 rows=2863 loops=1)
+  Sort Key: (((t.snapshot_ts AT TIME ZONE 'UTC'::text))::date) DESC, (round((COALESCE(sum(((t.est_sold_qty)::numeric * (t.est_sold_vwap)::numeric)), '0'::numeric) / 10000.0), 2)) DESC
+  Sort Method: quicksort  Memory: 329kB
+  Buffers: shared hit=49 read=73466, temp read=25250 written=25261
+  ->  GroupAggregate  (cost=709529.83..823124.88 rows=54810 width=148) (actual time=4698.641..6603.568 rows=2863 loops=1)
+        Group Key: (COALESCE(NULLIF((m.category)::text, ''::text), 'unknown'::text)), (((t.snapshot_ts AT TIME ZONE 'UTC'::text))::date)
+        Buffers: shared hit=43 read=73466, temp read=25250 written=25261
+        ->  Sort  (cost=709529.83..719632.43 rows=4041040 width=56) (actual time=4698.396..5319.476 rows=4041352 loops=1)
+              Sort Key: (COALESCE(NULLIF((m.category)::text, ''::text), 'unknown'::text)), (((t.snapshot_ts AT TIME ZONE 'UTC'::text))::date) DESC
+              Sort Method: external merge  Disk: 202000kB
+              Buffers: shared hit=35 read=73466, temp read=25250 written=25261
+              ->  Hash Left Join  (cost=62.02..185199.34 rows=4041040 width=56) (actual time=694.324..2603.616 rows=4041352 loops=1)
+                    Hash Cond: (t.item_id = m.item_id)
+                    Buffers: shared hit=32 read=73466
+                    ->  Append  (cost=0.00..144188.10 rows=4041040 width=32) (actual time=693.822..1753.128 rows=4041352 loops=1)
+                          Buffers: shared read=73466
+                          ->  Seq Scan on market_ticks_opt_p_2026_05_25 t_1  (cost=0.00..37.64 rows=1251 width=32) (actual time=693.820..694.085 rows=1251 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=22
+                          ->  Seq Scan on market_ticks_opt_p_2026_06_01 t_2  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.033..23.617 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_06_08 t_3  (cost=0.00..5350.77 rows=174368 width=32) (actual time=0.060..30.847 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_06_15 t_4  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.061..34.601 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_06_22 t_5  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.054..28.602 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_06_29 t_6  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.044..26.092 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_07_06 t_7  (cost=0.00..5350.77 rows=174369 width=32) (actual time=0.054..33.554 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_07_13 t_8  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.045..32.833 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_07_20 t_9  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.053..26.313 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_07_27 t_10  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.046..21.238 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_08_03 t_11  (cost=0.00..5350.77 rows=174368 width=32) (actual time=0.067..36.727 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_08_10 t_12  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.045..35.421 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_08_17 t_13  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.065..22.524 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_08_24 t_14  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.044..19.491 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_08_31 t_15  (cost=0.00..5350.77 rows=174369 width=32) (actual time=0.042..49.817 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_09_07 t_16  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.056..39.645 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_09_14 t_17  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.058..24.581 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_09_21 t_18  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.054..20.463 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_09_28 t_19  (cost=0.00..5350.77 rows=174368 width=32) (actual time=0.045..30.401 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_10_05 t_20  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.039..31.076 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_10_12 t_21  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.043..15.950 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_10_19 t_22  (cost=0.00..3307.21 rows=107849 width=32) (actual time=0.047..11.258 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_10_26 t_23  (cost=0.00..5350.77 rows=174368 width=32) (actual time=0.039..37.043 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_11_02 t_24  (cost=0.00..5308.54 rows=172989 width=32) (actual time=0.038..47.519 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_11_09 t_25  (cost=0.00..3745.18 rows=122084 width=32) (actual time=0.051..26.796 rows=122094 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2219
+                          ->  Seq Scan on market_ticks_opt_p_2026_11_16 t_26  (cost=0.00..3307.21 rows=107850 width=32) (actual time=0.045..25.704 rows=107857 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=1959
+                          ->  Seq Scan on market_ticks_opt_p_2026_11_23 t_27  (cost=0.00..5350.77 rows=174370 width=32) (actual time=0.051..48.486 rows=174382 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3171
+                          ->  Seq Scan on market_ticks_opt_p_2026_11_30 t_28  (cost=0.00..5308.54 rows=172991 width=32) (actual time=0.041..24.457 rows=173003 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=3146
+                          ->  Seq Scan on market_ticks_opt_p_2026_12_07 t_29  (cost=0.00..3708.54 rows=120834 width=32) (actual time=0.040..18.072 rows=120843 loops=1)
+                                Filter: (entry_price > 0)
+                                Buffers: shared read=2198
+                          ->  Seq Scan on market_ticks_opt_p_2026_12_14 t_30  (cost=0.00..0.00 rows=1 width=32) (actual time=0.010..0.010 rows=0 loops=1)
+                                Filter: (entry_price > 0)
+                          ->  Seq Scan on market_ticks_opt_default t_31  (cost=0.00..0.00 rows=1 width=32) (actual time=0.006..0.006 rows=0 loops=1)
+                                Filter: (entry_price > 0)
+                    ->  Hash  (cost=45.34..45.34 rows=1334 width=14) (actual time=0.444..0.445 rows=1334 loops=1)
+                          Buckets: 2048  Batches: 1  Memory Usage: 79kB
+                          Buffers: shared hit=32
+                          ->  Seq Scan on items_meta m  (cost=0.00..45.34 rows=1334 width=14) (actual time=0.040..0.229 rows=1334 loops=1)
+                                Buffers: shared hit=32
+Planning:
+  Buffers: shared hit=706 read=98 dirtied=4
+Planning Time: 12.621 ms
+JIT:
+  Functions: 139
+  Options: Inlining true, Optimization true, Expressions true, Deforming true
+  Timing: Generation 8.800 ms, Inlining 55.467 ms, Optimization 382.856 ms, Emission 256.220 ms, Total 703.342 ms
+Execution Time: 6641.368 ms
 ```
