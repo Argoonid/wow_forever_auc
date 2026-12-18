@@ -26,6 +26,10 @@ def _is_full_market_mode() -> bool:
     return os.getenv("COLLECT_FULL_MARKET", "true").strip().lower() not in {"0", "false", "no"}
 
 
+def _should_run_evaluator() -> bool:
+    return os.getenv("COLLECT_RUN_EVALUATOR", "false").strip().lower() in {"1", "true", "yes"}
+
+
 async def run_once() -> None:
     await init_market_db()
     source = BlizzardForeverSource()
@@ -166,7 +170,10 @@ async def run_once() -> None:
         gap_minutes,
     )
     await resolve_missing_metadata(batch_limit=80)
-    await evaluate_opportunities(snapshot_id)
+    if _should_run_evaluator():
+        await evaluate_opportunities(snapshot_id)
+    else:
+        logger.info("Скоринг evaluate_opportunities пропущен (COLLECT_RUN_EVALUATOR=false — экономия egress).")
 
 
 async def main() -> None:

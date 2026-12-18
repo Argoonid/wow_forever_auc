@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from config import settings
 from database import async_session_factory
@@ -636,8 +636,20 @@ class BlizzardForeverSource:
             await self._load_tape_state()
 
             async with async_session_factory() as session:
-                known_meta = {
-                    r.item_id: r for r in (await session.execute(select(ItemMeta))).scalars().all()
+                meta_rows = (
+                    await session.execute(
+                        select(
+                            ItemMeta.item_id,
+                            ItemMeta.tsm_market_value,
+                            ItemMeta.velocity_score,
+                            ItemMeta.is_active_pool,
+                            ItemMeta.is_hidden,
+                        )
+                    )
+                ).all()
+                known_meta: dict[int, tuple[int, float, bool, bool]] = {
+                    int(iid): (int(tsm or 0), float(vel or 0.0), bool(active), bool(hidden))
+                    for iid, tsm, vel, active, hidden in meta_rows
                 }
 
                 reg_books: dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -682,15 +694,16 @@ class BlizzardForeverSource:
 
                 ticks: list[MarketTick] = []
                 new_meta_rows: list[dict] = []
+                activate_ids: list[int] = []
+                velocity_updates: list[tuple[int, float]] = []
                 dow = snapshot_ts.weekday()
                 hod = snapshot_ts.hour
-                meta_dirty = False
 
                 for iid, stats in parsed_books.items():
                     min_b, entry_p, wall_p, total_q, num_auc, cheap_q, gap_q, p25_p = stats
                     meta = known_meta.get(iid)
 
-                    if not meta:
+                    if meta is None:
                         est_velocity = round(max(1.0, min(5000.0, total_q * 0.35)), 1)
                         new_meta_rows.append(
                             {
@@ -710,13 +723,12 @@ class BlizzardForeverSource:
                         )
                         ref_market = 0
                     else:
-                        if meta.velocity_score <= 0:
-                            meta.velocity_score = round(max(1.0, min(5000.0, total_q * 0.35)), 1)
-                            meta_dirty = True
-                        if not meta.is_active_pool and not meta.is_hidden:
-                            meta.is_active_pool = True
-                            meta_dirty = True
-                        ref_market = meta.tsm_market_value or 0
+                        tsm_mv, vel_score, is_active, is_hidden = meta
+                        if vel_score <= 0:
+                            velocity_updates.append((iid, round(max(1.0, min(5000.0, total_q * 0.35)), 1)))
+                        if not is_active and not is_hidden:
+                            activate_ids.append(iid)
+                        ref_market = tsm_mv
 
                     sold_q, sold_vwap = tape_map.get(iid, (0, 0))
 
@@ -744,6 +756,7 @@ class BlizzardForeverSource:
                     ticks.append(MarketTick(**tick_kwargs))
 
                 new_items_added = len(new_meta_rows)
+                meta_changed = False
                 if new_meta_rows:
                     for i in range(0, len(new_meta_rows), 500):
                         chunk = new_meta_rows[i : i + 500]
@@ -751,8 +764,24 @@ class BlizzardForeverSource:
                             index_elements=["item_id"]
                         )
                         await session.execute(stmt)
-                    await session.commit()
-                elif meta_dirty:
+                    meta_changed = True
+                if activate_ids:
+                    for i in range(0, len(activate_ids), 500):
+                        await session.execute(
+                            update(ItemMeta)
+                            .where(ItemMeta.item_id.in_(activate_ids[i : i + 500]))
+                            .values(is_active_pool=True)
+                        )
+                    meta_changed = True
+                if velocity_updates:
+                    for iid_u, vel_u in velocity_updates:
+                        await session.execute(
+                            update(ItemMeta)
+                            .where(ItemMeta.item_id == iid_u)
+                            .values(velocity_score=vel_u)
+                        )
+                    meta_changed = True
+                if meta_changed:
                     await session.commit()
 
             # Ленту сделок держим только по commodities — иначе 140к лотов BoE раздуют collector_state
