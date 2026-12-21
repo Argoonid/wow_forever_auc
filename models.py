@@ -68,19 +68,19 @@ class MarketTick(Base):
     source: Mapped[str] = mapped_column(String(16), default="tsm")
 
     item_id: Mapped[int] = mapped_column(Integer)
-    min_buyout: Mapped[int] = mapped_column(Integer)
-    entry_price: Mapped[int] = mapped_column(Integer)
-    wall_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    market_value: Mapped[int] = mapped_column(Integer, default=0)
+    min_buyout: Mapped[int] = mapped_column(BigInteger)
+    entry_price: Mapped[int] = mapped_column(BigInteger)
+    wall_price: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    market_value: Mapped[int] = mapped_column(BigInteger, default=0)
     quantity: Mapped[int] = mapped_column(Integer, default=0)
     num_auctions: Mapped[int] = mapped_column(Integer, default=0)
 
     # Геометрия стакана и синтетическая лента сделок (v4)
     cheap_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     gap_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    book_p25_price: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    book_p25_price: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     est_sold_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    est_sold_vwap: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    est_sold_vwap: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
 
     __table_args__ = (
         Index("uq_market_ticks_snap_item", "snapshot_id", "item_id", unique=True),
