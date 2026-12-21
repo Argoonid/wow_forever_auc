@@ -14,6 +14,7 @@ from sqlalchemy import (
     desc,
     func,
     text,
+    BigInteger,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
