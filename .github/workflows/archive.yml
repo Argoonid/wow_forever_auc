@@ -58,7 +58,7 @@ jobs:
         env:
           MARKET_DATABASE_URL: ${{ secrets.MARKET_DATABASE_URL }}
         run: |
-          ARGS="--lake-dir ../lake --retention-days ${{ github.event.inputs.retention_days || '6' }}"
+          ARGS="--lake-dir ../lake --retention-days ${{ github.event.inputs.retention_days || '3' }}"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi

@@ -66,3 +66,57 @@ models:
       - name: ticks_count
         data_tests:
           - not_null
+
+  - name: mart_abc_xyz_items
+    description: "Матрица ABC/XYZ-сегментации товаров за скользящее 30-дневное окно по обороту и стабильности спроса."
+    columns:
+      - name: item_id
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_items')
+                field: item_id
+      - name: abc_group
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["A", "B", "C", "No Sales"]
+      - name: xyz_group
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["X", "Y", "Z", "Low Activity"]
+      - name: abc_xyz_segment
+        data_tests:
+          - not_null
+
+  - name: mart_price_anomalies
+    description: "Детектор дневных ценовых аномалий (spike / crash) через 7-дневный rolling z-score без утечки текущего дня."
+    columns:
+      - name: daily_item_key
+        data_tests:
+          - unique
+          - not_null
+      - name: item_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_items')
+                field: item_id
+      - name: snapshot_date_utc
+        data_tests:
+          - not_null
+      - name: anomaly_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["spike", "crash", "normal"]
+      - name: is_anomaly
+        data_tests:
+          - not_null
